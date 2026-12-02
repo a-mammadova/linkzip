@@ -4,13 +4,12 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.*;
 
 public  class Linkzip {
-    // limits
     private static final int MAX_REQUEST_LINE_SIZE = 8192;
     private static final int MAX_HEADER_LINE_SIZE = 8192;
     private static final int MAX_HEADER_SIZE = 16384;
@@ -25,17 +24,41 @@ public  class Linkzip {
 
     public static void main(String[] args){
 
+        int coreThreads = 4;
+        int maxThreads = 16;
+        int queueCapacity = 100;
+
+        ThreadPoolExecutor workers = new ThreadPoolExecutor(coreThreads, maxThreads, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<>(queueCapacity));
+
         // try-w-res closes sources inside () auto
         try (ServerSocket serverSocket = new ServerSocket(PORT)) {
             System.out.println("linkzip on: " + BASE_URL);
 
-            while (true) {
-                Socket clientSocket = serverSocket.accept(); // accept tcp conn
-                new Thread(() -> handleClientSafely(clientSocket)).start();
+            while (!serverSocket.isClosed()) {
+                Socket clientSocket = serverSocket.accept();
+
+                try {
+                    workers.execute(() -> handleClientSafely(clientSocket));
+                }
+                catch (RejectedExecutionException e) {
+                    clientSocket.close();
+                    System.err.println("connection rejected => server overloaded");
+                }
             }
 
         } catch(IOException e) {
             System.err.println("server error, bro ->" + e.getMessage());
+        } finally {
+            workers.shutdown();
+
+            try {
+                if (!workers.awaitTermination(5, TimeUnit.SECONDS)) {
+                    workers.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                workers.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -43,6 +66,8 @@ public  class Linkzip {
     private static void handleClientSafely(Socket socket) {
         try {
             handleClient(socket);
+        } catch (SocketTimeoutException e) {
+            System.err.println("client timeout error: " + e.getMessage());
         } catch (IOException e) {
             System.err.println("client i/o error: " + e.getMessage());
         } catch (RuntimeException e) {
@@ -52,6 +77,9 @@ public  class Linkzip {
     }
 
     private static void handleClient(Socket socket) throws IOException {
+
+        socket.setSoTimeout(5000);
+
         try (socket;
              InputStream reader = socket.getInputStream();
              OutputStream out = socket.getOutputStream();
@@ -60,8 +88,6 @@ public  class Linkzip {
 
                 // read, parse incoming request
                 String request = readHttpLine(reader, MAX_REQUEST_LINE_SIZE);
-
-                System.out.println("just checking what is request ->\n" + request + "\n"); // DELETE
 
                 if (request == null || request.isEmpty()) {
                     sendResponse(out, "400", "Bad Request", "empty request");
@@ -90,8 +116,6 @@ public  class Linkzip {
                             "unsupported method or some nonsense");
                     return;
                 }
-
-                System.out.printf("request: %s, path: %s\n", method, path); // DELETE
 
                 // get content length
                 int contentLength = 0;
