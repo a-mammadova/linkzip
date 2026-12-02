@@ -95,14 +95,31 @@ public  class Linkzip {
 
                 // get content length
                 int contentLength = 0;
+                boolean contentLengthSeen = false;
+                int totalHeaderBytes = 0;
                 String header;
 
-                while ((header = readHttpLine(reader, MAX_HEADER_LINE_SIZE)) != null && !header.isEmpty()) {
+                while (true) {
+                    // CodeLinter: DavudIbrahim.go
+                    header = readHttpLine(reader, MAX_HEADER_LINE_SIZE);
+                    if (header == null) {
+                        throw new IOException("incomplete http headers");
+                    }
 
+                    // CodeLinter: DavudIbrahim.go
+                    totalHeaderBytes += header.length() + 2; // readHttpLine removes /r/n so we added 2 bytes back
+                    if (totalHeaderBytes > MAX_HEADER_SIZE) {
+                        sendResponse(out, "431", "Request Header Fields Too Large", "");
+                        return;
+                    }
+
+                    if (header.isEmpty()) {break;}
+
+                    // CodeLinter: DavudIbrahim.go
                     int separator = header.indexOf(":");
-
                     if (separator <= 0) {
-                        throw new IOException("malformed http request, missing ':'");
+                        sendResponse(out, "400", "Bad Request", "malformed header");
+                        return;
                     }
 
                     String headerName = header.substring(0, separator).trim();
@@ -110,17 +127,53 @@ public  class Linkzip {
 
                     if (headerName.equalsIgnoreCase("Transfer-Encoding")) {
                         sendResponse(out, "501", "Not Implemented",
-                                "transfer-encoding not supported yer");
+                                // GrammerLinter: DavudIbrahim.go
+                                "transfer-encoding not supported yet");
                         return;
                     }
 
                     if (headerName.equalsIgnoreCase("Content-Length")) {
-                        contentLength = Integer.parseInt(headerValue);
+
+                        if (contentLengthSeen) {
+                            sendResponse(out, "400", "Bad Request",
+                                    "duplicate content-length");
+                            return;
+                        }
+
+                        contentLengthSeen = true;
+
+                        if (!headerValue.matches("[0-9]+")) {
+                            sendResponse(out, "400", "Bad Request", "invalid content-length");
+                            return;
+                        }
+
+                        long parsedLength;
+
+                        try { parsedLength = Long.parseLong(headerValue);}
+                        catch (NumberFormatException e) {
+                            sendResponse(out, "400", "Bad Request", "invalid content-length");
+                            return;
+                        }
+
+                        if (parsedLength > MAX_BODY_SIZE) {
+                            sendResponse(out, "413", "Content Too Large", "");
+                            return;
+                        }
+
+                        contentLength = (int) parsedLength;
                     }
+                }
+
+                if (method.equalsIgnoreCase("POST") && path.equalsIgnoreCase("/zip") &&
+                        !contentLengthSeen) {
+
+                    sendResponse(out, "411", "Length Required", "");
+                    return;
                 }
 
                 // handle responses for methods
                 if (method.equalsIgnoreCase("POST") && path.equalsIgnoreCase("/zip")) {
+
                     byte[] bodyBytes = reader.readNBytes(contentLength);
 
                     if (bodyBytes.length != contentLength) {
